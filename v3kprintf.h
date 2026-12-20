@@ -70,7 +70,6 @@ namespace utils {
 #define FLAGS_UPPERCASE (1U <<  5U)
 #define FLAGS_CHAR      (1U <<  6U)
 #define FLAGS_SHORT     (1U <<  7U)
-#define FLAGS_LONG      (1U <<  8U)
 #define FLAGS_LONG_LONG (1U <<  9U)
 #define FLAGS_PRECISION (1U << 10U)
 #define FLAGS_WIDTH     (1U << 11U)
@@ -460,10 +459,10 @@ static inline int _vsnprintf(out_fct_type out, char* buffer, const size_t maxlen
       }
     }
 
-    // evaluate length field
+    // Vita uses 32-bit long, size_t and ptrdiff_t even on a 64-bit host.
+    // Only ll and j consume a 64-bit integer from the guest argument list.
     switch (*format) {
       case 'l' :
-        flags |= FLAGS_LONG;
         format++;
         if (*format == 'l') {
           flags |= FLAGS_LONG_LONG;
@@ -480,16 +479,14 @@ static inline int _vsnprintf(out_fct_type out, char* buffer, const size_t maxlen
         break;
 #if defined(PRINTF_SUPPORT_PTRDIFF_T)
       case 't' :
-        flags |= (sizeof(ptrdiff_t) == sizeof(long) ? FLAGS_LONG : FLAGS_LONG_LONG);
         format++;
         break;
 #endif
       case 'j' :
-        flags |= (sizeof(intmax_t) == sizeof(long) ? FLAGS_LONG : FLAGS_LONG_LONG);
+        flags |= FLAGS_LONG_LONG;
         format++;
         break;
       case 'z' :
-        flags |= (sizeof(size_t) == sizeof(long) ? FLAGS_LONG : FLAGS_LONG_LONG);
         format++;
         break;
       default :
@@ -537,16 +534,12 @@ static inline int _vsnprintf(out_fct_type out, char* buffer, const size_t maxlen
           if (flags & FLAGS_LONG_LONG) {
 #if defined(PRINTF_SUPPORT_LONG_LONG)
             const long long value = va.next<long long>(cpu, mem);
-            idx = _ntoa_long_long(out, buffer, idx, maxlen, (unsigned long long)(value > 0 ? value : 0 - value), value < 0, base, precision, width, flags);
+            idx = _ntoa_long_long(out, buffer, idx, maxlen, value < 0 ? 0ULL - (unsigned long long)value : (unsigned long long)value, value < 0, base, precision, width, flags);
 #endif
-          }
-          else if (flags & FLAGS_LONG) {
-            const long value = va.next<long>(cpu, mem);
-            idx = _ntoa_long(out, buffer, idx, maxlen, (unsigned long)(value > 0 ? value : 0 - value), value < 0, base, precision, width, flags);
           }
           else {
             const int value = (flags & FLAGS_CHAR) ? (char)va.next<int>(cpu, mem) : (flags & FLAGS_SHORT) ? (short int)va.next<int>(cpu, mem): va.next<int>(cpu, mem);
-            idx = _ntoa_long(out, buffer, idx, maxlen, (unsigned int)(value > 0 ? value : 0 - value), value < 0, base, precision, width, flags);
+            idx = _ntoa_long(out, buffer, idx, maxlen, value < 0 ? 0U - (unsigned int)value : (unsigned int)value, value < 0, base, precision, width, flags);
           }
         }
         else {
@@ -555,9 +548,6 @@ static inline int _vsnprintf(out_fct_type out, char* buffer, const size_t maxlen
 #if defined(PRINTF_SUPPORT_LONG_LONG)
             idx = _ntoa_long_long(out, buffer, idx, maxlen, va.next<unsigned long long>(cpu, mem), false, base, precision, width, flags);
 #endif
-          }
-          else if (flags & FLAGS_LONG) {
-            idx = _ntoa_long(out, buffer, idx, maxlen, va.next<unsigned long>(cpu, mem), false, base, precision, width, flags);
           }
           else {
             const unsigned int value = (flags & FLAGS_CHAR) ? (unsigned char)va.next<unsigned int>(cpu, mem) : (flags & FLAGS_SHORT) ?
