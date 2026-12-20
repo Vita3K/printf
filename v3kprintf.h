@@ -145,6 +145,11 @@ static inline size_t _ntoa_format(out_fct_type out, char* buffer, size_t idx, si
 {
   const size_t start_idx = idx;
 
+  // Zero has no hexadecimal prefix, even with the alternate form.
+  if (base == 16U && (len == 0U || (len == 1U && buf[0] == '0'))) {
+    flags &= ~FLAGS_HASH;
+  }
+
   // pad leading zeros
   while (!(flags & FLAGS_LEFT) && (len < prec) && (len < PRINTF_NTOA_BUFFER_SIZE)) {
     buf[len++] = '0';
@@ -493,6 +498,11 @@ static inline int _vsnprintf(out_fct_type out, char* buffer, const size_t maxlen
         break;
     }
 
+    // An incomplete conversion at the end contributes no characters.
+    if (!*format) {
+      break;
+    }
+
     // evaluate specifier
     switch (*format) {
       case 'd' :
@@ -500,8 +510,7 @@ static inline int _vsnprintf(out_fct_type out, char* buffer, const size_t maxlen
       case 'u' :
       case 'x' :
       case 'X' :
-      case 'o' :
-      case 'b' : {
+      case 'o' : {
         // set the base
         unsigned int base;
         if (*format == 'x' || *format == 'X') {
@@ -509,10 +518,6 @@ static inline int _vsnprintf(out_fct_type out, char* buffer, const size_t maxlen
         }
         else if (*format == 'o') {
           base =  8U;
-        }
-        else if (*format == 'b') {
-          base =  2U;
-          flags &= ~FLAGS_HASH;   // no hash for bin format
         }
         else {
           base = 10U;
@@ -523,7 +528,7 @@ static inline int _vsnprintf(out_fct_type out, char* buffer, const size_t maxlen
           flags |= FLAGS_UPPERCASE;
         }
 
-        // no plus or space flag for u, x, X, o, b
+        // no plus or space flag for u, x, X, o
         if ((*format != 'i') && (*format != 'd')) {
           flags &= ~(FLAGS_PLUS | FLAGS_SPACE);
         }
