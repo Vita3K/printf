@@ -715,7 +715,14 @@ static inline int _vsnprintf(out_fct_type out, char* buffer, const size_t maxlen
         precision = _atoi(&format);
       }
       else if (*format == '*') {
-        precision = (unsigned int)va.next<int>(cpu, mem);
+        // A negative precision is taken as if it were left out
+        const int prec = va.next<int>(cpu, mem);
+        if (prec >= 0) {
+          precision = (unsigned int)prec;
+        }
+        else {
+          flags &= ~FLAGS_PRECISION;
+        }
         format++;
       }
     }
