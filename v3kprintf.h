@@ -145,8 +145,8 @@ static inline size_t _ntoa_format(out_fct_type out, char* buffer, size_t idx, si
 {
   const size_t start_idx = idx;
 
-  // Zero has no hexadecimal prefix, even with the alternate form.
-  if (base == 16U && (len == 0U || (len == 1U && buf[0] == '0'))) {
+  // Zero has no hexadecimal or octal prefix, even with the alternate form.
+  if ((base == 16U || base == 8U) && (len == 0U || (len == 1U && buf[0] == '0'))) {
     flags &= ~FLAGS_HASH;
   }
 
