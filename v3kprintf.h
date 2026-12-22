@@ -525,6 +525,89 @@ static inline size_t _clib_ftoa(out_fct_type out, char* buffer, size_t idx, size
   return idx;
 }
 
+// Writes text with the sign or prefix in front of it and padding up to width: zeros between the
+// two with the 0 flag, spaces otherwise
+static inline size_t _out_padded(out_fct_type out, char* buffer, size_t idx, size_t maxlen, const std::string &prefix, const std::string &text, unsigned int width, unsigned int flags, bool zeros)
+{
+  const size_t length = prefix.size() + text.size();
+  const size_t pad = width > length ? width - length : 0U;
+  zeros = zeros && (flags & FLAGS_ZEROPAD) && !(flags & FLAGS_LEFT);
+  if (!(flags & FLAGS_LEFT) && !zeros) {
+    for (size_t i = 0U; i < pad; i++) {
+      out(' ', buffer, idx++, maxlen);
+    }
+  }
+  for (const char c : prefix) {
+    out(c, buffer, idx++, maxlen);
+  }
+  if (zeros) {
+    for (size_t i = 0U; i < pad; i++) {
+      out('0', buffer, idx++, maxlen);
+    }
+  }
+  for (const char c : text) {
+    out(c, buffer, idx++, maxlen);
+  }
+  if (flags & FLAGS_LEFT) {
+    for (size_t i = 0U; i < pad; i++) {
+      out(' ', buffer, idx++, maxlen);
+    }
+  }
+  return idx;
+}
+
+// Writes the %a or %A of value the way sceClib does: the hex digits of the fraction without their
+// trailing zeros, or as many as the precision cut off, and the binary exponent. A denormal has a
+// leading 0 and the exponent -1022, and the # flag adds nothing.
+static inline size_t _clib_atoa(out_fct_type out, char* buffer, size_t idx, size_t maxlen, double value, unsigned int prec, unsigned int width, unsigned int flags, bool upper)
+{
+  uint64_t bits;
+  std::memcpy(&bits, &value, sizeof(bits));
+  std::string prefix = (bits >> 63) ? "-" : (flags & FLAGS_PLUS) ? "+" : (flags & FLAGS_SPACE) ? " " : "";
+  if (std::isnan(value) || std::isinf(value)) {
+    const char *text = std::isnan(value) ? (upper ? "NAN" : "nan") : (upper ? "INF" : "inf");
+    return _out_padded(out, buffer, idx, maxlen, prefix, text, width, flags, false);
+  }
+  const int biased = static_cast<int>((bits >> 52) & 0x7FF);
+  const uint64_t mantissa = bits & ((UINT64_C(1) << 52) - 1U);
+  const char *digits = upper ? "0123456789ABCDEF" : "0123456789abcdef";
+  std::string fraction;
+  for (int shift = 48; shift >= 0; shift -= 4) {
+    fraction += digits[(mantissa >> shift) & 0xFU];
+  }
+  if (flags & FLAGS_PRECISION) {
+    fraction.resize(prec, '0');
+  }
+  else {
+    fraction.erase(fraction.find_last_not_of('0') + 1);
+  }
+  const int exponent = biased == 0 ? (mantissa ? -1022 : 0) : biased - 1023;
+  std::string text(1, biased == 0 ? '0' : '1');
+  if (!fraction.empty()) {
+    text += '.' + fraction;
+  }
+  text += upper ? 'P' : 'p';
+  text += exponent < 0 ? '-' : '+';
+  text += std::to_string(exponent < 0 ? -exponent : exponent);
+  prefix += upper ? "0X" : "0x";
+  return _out_padded(out, buffer, idx, maxlen, prefix, text, width, flags, true);
+}
+
+// Writes the %p of a guest pointer the way sceClib does: 0x and its lowercase hex digits, at least
+// as many as the precision, and zeros after the 0x with the 0 flag
+static inline size_t _clib_ptoa(out_fct_type out, char* buffer, size_t idx, size_t maxlen, uint32_t value, unsigned int prec, unsigned int width, unsigned int flags)
+{
+  std::string text;
+  do {
+    text.insert(text.begin(), "0123456789abcdef"[value & 0xFU]);
+    value >>= 4U;
+  } while (value);
+  if ((flags & FLAGS_PRECISION) && text.size() < prec) {
+    text.insert(0, prec - text.size(), '0');
+  }
+  return _out_padded(out, buffer, idx, maxlen, "0x", text, width, flags, !(flags & FLAGS_PRECISION));
+}
+
 // Writes a floating point conversion of value: f, F, e, E, g or G, which the host's own snprintf
 // formats
 static inline size_t _ftoa(out_fct_type out, char* buffer, size_t idx, size_t maxlen, double value, unsigned int prec, unsigned int width, unsigned int flags, char conversion)
@@ -741,6 +824,16 @@ static inline int _vsnprintf(out_fct_type out, char* buffer, const size_t maxlen
         break;
       }
 #if defined(PRINTF_SUPPORT_FLOAT)
+      case 'a' :
+      case 'A' :
+        if (style == FormatStyle::clib) {
+          idx = _clib_atoa(out, buffer, idx, maxlen, va.next<double>(cpu, mem), precision, width, flags, *format == 'A');
+        }
+        else {
+          idx = _ftoa(out, buffer, idx, maxlen, va.next<double>(cpu, mem), precision, width, flags, *format);
+        }
+        format++;
+        break;
       case 'f' :
       case 'F' :
       case 'e' :
@@ -762,10 +855,11 @@ static inline int _vsnprintf(out_fct_type out, char* buffer, const size_t maxlen
 #endif  // PRINTF_SUPPORT_FLOAT
       case 'c' : {
         unsigned int l = 1U;
-        // pre padding
+        // pre padding, which sceClib makes zeros with the 0 flag
+        const char pad = (style == FormatStyle::clib && (flags & FLAGS_ZEROPAD)) ? '0' : ' ';
         if (!(flags & FLAGS_LEFT)) {
           while (l++ < width) {
-            out(' ', buffer, idx++, maxlen);
+            out(pad, buffer, idx++, maxlen);
           }
         }
         // char output
@@ -794,13 +888,14 @@ static inline int _vsnprintf(out_fct_type out, char* buffer, const size_t maxlen
         }
         p = p != nullptr ? p : "(null)";
         unsigned int l = _strlen(p);
-        // pre padding
+        // pre padding, which sceClib makes zeros with the 0 flag
         if (flags & FLAGS_PRECISION) {
           l = (l < precision ? l : precision);
         }
+        const char pad = (style == FormatStyle::clib && (flags & FLAGS_ZEROPAD)) ? '0' : ' ';
         if (!(flags & FLAGS_LEFT)) {
           while (l++ < width) {
-            out(' ', buffer, idx++, maxlen);
+            out(pad, buffer, idx++, maxlen);
           }
         }
         // string output
@@ -818,6 +913,11 @@ static inline int _vsnprintf(out_fct_type out, char* buffer, const size_t maxlen
       }
 
       case 'p' : {
+        if (style == FormatStyle::clib) {
+          idx = _clib_ptoa(out, buffer, idx, maxlen, va.next<Ptr<void>>(cpu, mem).address(), precision, width, flags);
+          format++;
+          break;
+        }
         width = sizeof(void*) * 2U;
         flags |= FLAGS_ZEROPAD | FLAGS_UPPERCASE;
 #if defined(PRINTF_SUPPORT_LONG_LONG)
@@ -836,7 +936,13 @@ static inline int _vsnprintf(out_fct_type out, char* buffer, const size_t maxlen
       }
 
       case '%' :
-        out('%', buffer, idx++, maxlen);
+        // sceClib pads a %% to its width, with zeros with the 0 flag
+        if (style == FormatStyle::clib) {
+          idx = _out_padded(out, buffer, idx, maxlen, "", "%", width, flags, true);
+        }
+        else {
+          out('%', buffer, idx++, maxlen);
+        }
         format++;
         break;
 
