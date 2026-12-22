@@ -33,13 +33,23 @@
 
 #include <cstdarg>
 #include <cstddef>
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 
 #include <module/vargs.h>
 
 namespace utils {
+// Whose formatting to follow: the C standard's, or the quirks of the Vita's sceClib functions
+enum class FormatStyle {
+  standard,
+  clib,
+};
+
 // ntoa conversion buffer size, this must be big enough to hold
 // one converted numeric number including padded zeros (dynamically created on stack)
 // 32 byte is a good default
@@ -254,6 +264,267 @@ static inline size_t _ntoa_long_long(out_fct_type out, char* buffer, size_t idx,
 
 
 #if defined(PRINTF_SUPPORT_FLOAT)
+// Floating point the way the Vita's sceClib formats it. Its digits come from a decimal exponent that it
+// estimates from the binary exponent and corrects when the value reaches the next power of ten,
+// except when that power is a positive multiple of 4. So a value from 10^4 up to 2^14, from 10^8 up
+// to 2^27 and so on gets an exponent one too small, and the value over that power, its leading 1,
+// is lost: 12345.678 gives 2345.678. It keeps 24 significant digits, as three chunks of 8, and zeros
+// after them.
+static constexpr int VITA_FLOAT_DIGITS = 24;
+
+// The double nearest 10^n
+static inline double _pow10(int n)
+{
+  char text[8];
+  std::snprintf(text, sizeof(text), "1e%d", n);
+  return std::strtod(text, nullptr);
+}
+
+// Gives the 24 digits of value, which is above 0, with the point after the first, and the exponent
+// of the first
+static inline int _vita_digits(double value, char digits[VITA_FLOAT_DIGITS])
+{
+  uint64_t bits;
+  std::memcpy(&bits, &value, sizeof(bits));
+  const int binary_exponent = static_cast<int>((bits >> 52) & 0x7FF) - 1023;
+  int exponent = static_cast<int>(std::floor(binary_exponent * 0.30102999566398119521));
+  if (value >= _pow10(exponent + 1) && !(exponent + 1 > 0 && (exponent + 1) % 4 == 0)) {
+    exponent++;
+  }
+
+  // The first chunk holds the units digit and 7 more. With the exponent one too small it holds 9
+  // digits, of which the lowest 8 stay, and its leading zeros then move to the end.
+  double scaled = value / _pow10(exponent) * 1e7;
+  uint64_t chunk = static_cast<uint64_t>(scaled);
+  const bool overflow = chunk >= 100000000U;
+  double rest = scaled - static_cast<double>(chunk);
+  chunk %= 100000000U;
+  for (int i = 0; i < VITA_FLOAT_DIGITS; i += 8) {
+    if (i > 0) {
+      scaled = rest * 1e8;
+      chunk = static_cast<uint64_t>(scaled);
+      rest = scaled - static_cast<double>(chunk);
+    }
+    for (int j = 7; j >= 0; j--) {
+      digits[i + j] = static_cast<char>('0' + chunk % 10U);
+      chunk /= 10U;
+    }
+  }
+  int zeros = 0;
+  while (overflow && zeros < 7 && digits[zeros] == '0') {
+    zeros++;
+  }
+  std::memmove(digits, digits + zeros, VITA_FLOAT_DIGITS - zeros);
+  std::memset(digits + VITA_FLOAT_DIGITS - zeros, '0', zeros);
+  return exponent - zeros;
+}
+
+// Rounds the digits half up to count of them, which leaves a 1 in front on a carry, and gives
+// whether it carried
+static inline bool _round_digits(std::string &digits, int count)
+{
+  if (count < 0) {
+    digits.clear();
+    return false;
+  }
+  if (static_cast<size_t>(count) >= digits.size()) {
+    digits.append(count - digits.size(), '0');
+    return false;
+  }
+  const bool up = digits[count] >= '5';
+  digits.resize(count);
+  if (!up) {
+    return false;
+  }
+  for (int i = count - 1; i >= 0; i--) {
+    if (digits[i] != '9') {
+      digits[i]++;
+      return false;
+    }
+    digits[i] = '0';
+  }
+  digits.insert(digits.begin(), '1');
+  return true;
+}
+
+// The digits and the exponent of the first of a value that isn't negative
+static inline void _float_digits(double value, std::string &digits, int &exponent)
+{
+  char buf[VITA_FLOAT_DIGITS];
+  if (value == 0.0) {
+    std::memset(buf, '0', sizeof(buf));
+    exponent = 0;
+  }
+  else {
+    exponent = _vita_digits(value, buf);
+  }
+  digits.assign(buf, sizeof(buf));
+}
+
+// The fixed notation of value with prec digits after the point, without the point when prec is 0,
+// and the exponent of its first digit after rounding
+static inline std::string _fixed(double value, unsigned int prec, bool hash, int *first = nullptr)
+{
+  std::string digits;
+  int exponent;
+  _float_digits(value, digits, exponent);
+  const int count = exponent + 1 + static_cast<int>(prec);
+  if (count > 0) {
+    exponent += _round_digits(digits, count);
+  }
+  else if (count == 0 && digits[0] >= '5') {
+    digits = "1";
+    exponent++;
+  }
+  else {
+    digits.clear();
+    exponent = -static_cast<int>(prec) - 1;
+  }
+  if (first) {
+    *first = exponent;
+  }
+  std::string whole, fraction;
+  if (exponent >= 0) {
+    whole = digits.substr(0, exponent + 1);
+    fraction = digits.substr(std::min(digits.size(), static_cast<size_t>(exponent + 1)));
+  }
+  else {
+    whole = "0";
+    fraction = std::string(-exponent - 1, '0') + digits;
+  }
+  fraction.resize(prec, '0');
+  return (prec || hash) ? whole + '.' + fraction : whole;
+}
+
+// The exponential notation of value with prec digits after the point
+static inline std::string _exponential(double value, unsigned int prec, bool hash, bool upper, bool strip)
+{
+  std::string digits;
+  int exponent;
+  _float_digits(value, digits, exponent);
+  if (_round_digits(digits, static_cast<int>(prec) + 1)) {
+    exponent++;
+    digits.pop_back();
+  }
+  std::string fraction = digits.substr(1);
+  if (strip) {
+    fraction.erase(fraction.find_last_not_of('0') + 1);
+  }
+  std::string text(1, digits[0]);
+  if (!fraction.empty() || hash) {
+    text += '.' + fraction;
+  }
+  text += upper ? 'E' : 'e';
+  text += exponent < 0 ? '-' : '+';
+  const unsigned int magnitude = static_cast<unsigned int>(exponent < 0 ? -exponent : exponent);
+  if (magnitude < 10U) {
+    text += '0';
+  }
+  text += std::to_string(magnitude);
+  return text;
+}
+
+// The %g notation: exponential below 10^-4 and from 10^prec on, fixed otherwise, without its
+// trailing zeros unless the # flag is set. The fixed notation keeps the zeros up to the place of its
+// first digit, which a Vita can make 0.
+static inline std::string _general(double value, unsigned int prec, bool hash)
+{
+  if (prec == 0U) {
+    prec = 1U;
+  }
+  std::string digits;
+  int exponent;
+  _float_digits(value, digits, exponent);
+  if (value != 0.0) {
+    exponent += _round_digits(digits, static_cast<int>(prec));
+  }
+  if (exponent < -4 || exponent >= static_cast<int>(prec)) {
+    return _exponential(value, prec - 1U, hash, false, !hash);
+  }
+  int first;
+  std::string text = _fixed(value, prec - 1U - exponent, hash, &first);
+  if (hash || text.find('.') == std::string::npos) {
+    return text;
+  }
+  const size_t point = text.find('.');
+  size_t end = text.find_last_not_of('0') + 1;
+  if (value != 0.0 && first < 0) {
+    end = std::max(end, point + 1 + static_cast<size_t>(-first));
+  }
+  if (end == point + 1) {
+    end = point;
+  }
+  return text.substr(0, end);
+}
+
+// Writes a floating point conversion of value the way sceClib does: f, e, E or g
+static inline size_t _clib_ftoa(out_fct_type out, char* buffer, size_t idx, size_t maxlen, double value, unsigned int prec, unsigned int width, unsigned int flags, char conversion)
+{
+  if (!(flags & FLAGS_PRECISION)) {
+    prec = 6U;
+  }
+  const bool negative = std::signbit(value);
+  if (negative) {
+    value = -value;
+  }
+  const bool hash = (flags & FLAGS_HASH) != 0U;
+  std::string text;
+  bool finite = true;
+  if (std::isnan(value)) {
+    text = "nan";
+    finite = false;
+  }
+  else if (std::isinf(value)) {
+    text = "inf";
+    finite = false;
+  }
+  else if (conversion == 'e' || conversion == 'E') {
+    text = _exponential(value, prec, hash, conversion == 'E', false);
+  }
+  else if (conversion == 'g') {
+    text = _general(value, prec, hash);
+  }
+  else {
+    text = _fixed(value, prec, hash);
+  }
+
+  std::string sign;
+  if (negative) {
+    sign = "-";
+  }
+  else if (flags & FLAGS_PLUS) {
+    sign = "+";
+  }
+  else if (flags & FLAGS_SPACE) {
+    sign = " ";
+  }
+  const size_t length = sign.size() + text.size();
+  const size_t pad = width > length ? width - length : 0U;
+  const bool zeros = finite && (flags & FLAGS_ZEROPAD) && !(flags & FLAGS_LEFT);
+  if (!(flags & FLAGS_LEFT) && !zeros) {
+    for (size_t i = 0U; i < pad; i++) {
+      out(' ', buffer, idx++, maxlen);
+    }
+  }
+  for (const char c : sign) {
+    out(c, buffer, idx++, maxlen);
+  }
+  if (zeros) {
+    for (size_t i = 0U; i < pad; i++) {
+      out('0', buffer, idx++, maxlen);
+    }
+  }
+  for (const char c : text) {
+    out(c, buffer, idx++, maxlen);
+  }
+  if (flags & FLAGS_LEFT) {
+    for (size_t i = 0U; i < pad; i++) {
+      out(' ', buffer, idx++, maxlen);
+    }
+  }
+  return idx;
+}
+
 // Writes a floating point conversion of value: f, F, e, E, g or G, which the host's own snprintf
 // formats
 static inline size_t _ftoa(out_fct_type out, char* buffer, size_t idx, size_t maxlen, double value, unsigned int prec, unsigned int width, unsigned int flags, char conversion)
@@ -296,10 +567,12 @@ static inline size_t _ftoa(out_fct_type out, char* buffer, size_t idx, size_t ma
 
 
 // internal vsnprintf
-static inline int _vsnprintf(out_fct_type out, char* buffer, const size_t maxlen, const char* format, CPUState &cpu, MemState &mem, module::vargs &va)
+static inline int _vsnprintf(out_fct_type out, char* buffer, const size_t maxlen, const char* format, CPUState &cpu, MemState &mem, module::vargs &va, FormatStyle style = FormatStyle::standard, size_t* written = nullptr)
 {
   unsigned int flags, width, precision, n;
   size_t idx = 0U;
+  // The characters written that the count leaves out
+  size_t uncounted = 0U;
 
   if (!buffer) {
     // use null output function
@@ -474,7 +747,16 @@ static inline int _vsnprintf(out_fct_type out, char* buffer, const size_t maxlen
       case 'E' :
       case 'g' :
       case 'G' :
-        idx = _ftoa(out, buffer, idx, maxlen, va.next<double>(cpu, mem), precision, width, flags, *format);
+        // sceClib has no %G, which prints its letter
+        if (style == FormatStyle::clib && *format == 'G') {
+          out(*format, buffer, idx++, maxlen);
+        }
+        else if (style == FormatStyle::clib) {
+          idx = _clib_ftoa(out, buffer, idx, maxlen, va.next<double>(cpu, mem), precision, width, flags, *format == 'F' ? 'f' : *format);
+        }
+        else {
+          idx = _ftoa(out, buffer, idx, maxlen, va.next<double>(cpu, mem), precision, width, flags, *format);
+        }
         format++;
         break;
 #endif  // PRINTF_SUPPORT_FLOAT
@@ -500,6 +782,16 @@ static inline int _vsnprintf(out_fct_type out, char* buffer, const size_t maxlen
 
       case 's' : {
         const char *p = va.next<Ptr<char>>(cpu, mem).get(mem);
+        if (p == nullptr && style == FormatStyle::clib) {
+          // sceClib writes (null) whole for a NULL string, whatever the precision, and leaves it
+          // out of the count it returns
+          for (const char *c = "(null)"; *c; c++) {
+            out(*c, buffer, idx++, maxlen);
+            uncounted++;
+          }
+          format++;
+          break;
+        }
         p = p != nullptr ? p : "(null)";
         unsigned int l = _strlen(p);
         // pre padding
@@ -558,8 +850,11 @@ static inline int _vsnprintf(out_fct_type out, char* buffer, const size_t maxlen
   // termination
   out((char)0, buffer, idx < maxlen ? idx : maxlen - 1U, maxlen);
 
+  if (written) {
+    *written = idx;
+  }
   // return written chars without terminating \0
-  return (int)idx;
+  return (int)(idx - uncounted);
 }
 
 ///////////////////////////////////////////////////////
@@ -582,12 +877,15 @@ inline int sprintf(char* buffer, const char* format, CPUState &cpu, MemState &me
  * \param buffer A pointer to the buffer where to store the formatted string
  * \param count The maximum number of characters to store in the buffer, including a terminating null character
  * \param format A string that specifies the format of the output
+ * \param style Whose formatting to follow, FormatStyle::clib for the Vita's sceClib functions
+ * \param written If not null, gets the number of characters formatted, which can be more than the
+ *        count returned in the sceClib style
  * \return The number of characters that are WRITTEN into the buffer, not counting the terminating null character
  *         If the formatted string is truncated the buffer size (count) is returned
  */
-inline int snprintf(char* buffer, size_t count, const char* format, CPUState &cpu, MemState &mem, module::vargs &args)
+inline int snprintf(char* buffer, size_t count, const char* format, CPUState &cpu, MemState &mem, module::vargs &args, FormatStyle style = FormatStyle::standard, size_t* written = nullptr)
 {
-  const int ret = _vsnprintf(_out_buffer, buffer, count, format, cpu, mem, args);
+  const int ret = _vsnprintf(_out_buffer, buffer, count, format, cpu, mem, args, style, written);
   return ret;
 }
 }
